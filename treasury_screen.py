@@ -35,6 +35,12 @@ TENOR_TO_MONTH = {
     "30 YR": 360
 }
 
+# --- Visual/theme configuration (simple) ---
+PRIMARY_COLOR = "#0b6cff"  # blue accent
+BG_COLOR = "#f7fafc"
+CARD_BG = "#ffffff"
+HEADER_FONT = "'Helvetica Neue', Helvetica, Arial, sans-serif"
+
 # --- Utility functions ---
 @st.cache_data(ttl=3600)
 def download_treasury_csv(url=TREASURY_CSV_URL):
@@ -100,9 +106,20 @@ def fit_spline_and_residuals(months, yields, eval_months):
         return None, None
 
 # --- Streamlit UI ---
-st.set_page_config(page_title="US Treasury Cheap/Rich Screener", layout="wide")
-st.title("US Treasuries: Cheap vs Rich Screener")
+st.set_page_config(page_title="US Treasury Cheap/Rich Screener", layout="wide", page_icon="📈", initial_sidebar_state="expanded")
 
+# inject a bit of CSS for a cleaner look
+st.markdown(f"""
+<style>
+    .reportview-container {{ background: {BG_COLOR}; font-family: {HEADER_FONT}; }}
+    header .title {{ color: {PRIMARY_COLOR}; }}
+    .stApp > .main {{ padding: 1rem 2rem; }}
+    .css-1d391kg {{ background-color: {CARD_BG}; box-shadow: 0 1px 3px rgba(0,0,0,0.06); }}
+    .stSidebar {{ background-color: {CARD_BG}; padding: 1rem; }}
+</style>
+""", unsafe_allow_html=True)
+
+st.markdown(f"# 📈 US Treasuries: Cheap vs Rich Screener")
 st.markdown("""
 This app uses two simple methods to flag whether Treasury tenors are relatively **cheap** (yield above model/historical) or **rich** (yield below model/historical).
 - Cross-sectional: spline-implied curve residual (actual - fitted)
@@ -118,6 +135,25 @@ with st.sidebar:
     st.markdown("---")
     st.write("Data source: U.S. Treasury daily yield curve CSV")
     st.write(f"CSV URL: {TREASURY_CSV_URL}")
+
+# small helper: style the results table for better readability
+def _signal_bg_color(signal_val):
+    colors = {
+        'Strong Cheap': 'background-color: #b8f1b0; color: #064e12;',
+        'Weak Cheap': 'background-color: #e6f7e8; color: #0a6b1a;',
+        'Neutral': '',
+        'Weak Rich': 'background-color: #fff0f0; color: #6b0a0a;',
+        'Strong Rich': 'background-color: #f8b4b4; color: #4a0202;'
+    }
+    return colors.get(signal_val, '')
+
+def _residual_style(v):
+    try:
+        if pd.isna(v):
+            return ''
+        return 'color: #0b6cff; font-weight: 600;' if v > 0 else 'color: #d62828; font-weight: 600;'
+    except Exception:
+        return ''
 
 # Download data
 with st.spinner("Downloading Treasury yield curve data..."):
@@ -201,16 +237,33 @@ res_df['signal'] = res_df.apply(combine_flags, axis=1)
 
 # Display table
 st.subheader("Screening results")
-st.dataframe(res_df[['months','yield_%','hist_mean_%','hist_std_%','z_score','residual_bps','flag_z','flag_res','signal']], height=420)
 
-# Highlight top candidates
-st.subheader("Top cheap (by residual bps)")
+# prepare display with styling
+display_cols = ['months','yield_%','hist_mean_%','hist_std_%','z_score','residual_bps','flag_z','flag_res','signal']
+styled = res_df[display_cols].copy()
+styled_df = styled.style.map(lambda v: _signal_bg_color(v), subset=['signal'])
+styled_df = styled_df.map(lambda v: _residual_style(v), subset=['residual_bps'])
+styled_df = styled_df.format({
+    'months': '{:.1f}',
+    'yield_%': '{:.3f}',
+    'hist_mean_%': '{:.3f}',
+    'hist_std_%': '{:.3f}',
+    'z_score': '{:.2f}',
+    'residual_bps': '{:.1f}'
+})
+st.dataframe(styled_df, height=480)
+
+# Highlight top candidates side-by-side
 top_cheap = res_df.sort_values('residual_bps', ascending=False).head(5)
-st.table(top_cheap[['yield_%','residual_bps','z_score','signal']])
-
-st.subheader("Top rich (by residual bps)")
 top_rich = res_df.sort_values('residual_bps').head(5)
-st.table(top_rich[['yield_%','residual_bps','z_score','signal']])
+
+col1, col2 = st.columns(2)
+with col1:
+    st.subheader("Top cheap (by residual bps)")
+    st.table(top_cheap[['yield_%','residual_bps','z_score','signal']])
+with col2:
+    st.subheader("Top rich (by residual bps)")
+    st.table(top_rich[['yield_%','residual_bps','z_score','signal']])
 
 # Optional per-tenor plots
 if show_plots:
@@ -218,18 +271,20 @@ if show_plots:
     for tenor in res_df.index:
         if tenor in history_df.columns:
             series = history_df[tenor].dropna().tail(history_days*2)  # show more history for context
-            fig, ax = plt.subplots(2,1, figsize=(8,4), sharex=True)
-            ax[0].plot(series.index, series.values, label=f"{tenor} yield")
+            fig, ax = plt.subplots(2,1, figsize=(10,3), sharex=True)
+            ax[0].plot(series.index, series.values, label=f"{tenor} yield", color='#0b6cff')
             ax[0].axhline(res_df.loc[tenor,'hist_mean_%'], color='gray', linestyle='--', label='hist mean')
             ax[0].set_ylabel("Yield %")
-            ax[0].legend()
+            ax[0].legend(loc='upper left', fontsize='small')
             # z-score
             zseries = (series - series.tail(history_days).mean()) / series.tail(history_days).std(ddof=0)
-            ax[1].plot(series.index, zseries, label='z-score')
+            ax[1].plot(series.index, zseries, label='z-score', color='#d62828')
             ax[1].axhline(z_threshold, color='green', linestyle='--')
             ax[1].axhline(-z_threshold, color='red', linestyle='--')
             ax[1].set_ylabel("Z")
-            ax[1].legend()
+            ax[1].legend(loc='upper left', fontsize='small')
+            fig.tight_layout()
             st.pyplot(fig)
+            plt.close(fig)
 
 st.markdown("**Notes / Limitations:**\n- This is a simple screening tool. 'Cheap' here is purely relative to either the fitted cross-sectional curve or historical distribution.\n- For trading decisions, consider liquidity, on-the-run/off-the-run status, repo costs, carry, and risk.\n- For production use, add error handling, caching, and data quality checks.")

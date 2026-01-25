@@ -124,15 +124,35 @@ st.markdown("""
 This app uses two simple methods to flag whether Treasury tenors are relatively **cheap** (yield above model/historical) or **rich** (yield below model/historical).
 - Cross-sectional: spline-implied curve residual (actual - fitted)
 - Time-series: z-score vs rolling historical mean/std
+
+**Quick Z-Score Guide:**  
+- **Positive z-score:** Yield > historical average → "cheap" (higher yield = lower price).  
+- **Negative z-score:** Yield < historical average → "rich" (lower yield = higher price).  
+- See sidebar for full details.
 """)
 
 with st.sidebar:
     st.header("Settings")
     history_days = st.number_input("Historical lookback (days)", min_value=30, max_value=2000, value=252, step=10)
+    rolling_days = st.number_input("Rolling window (days)", min_value=1, max_value=365, value=30, step=1)
     z_threshold = st.slider("Z-score threshold (abs) to flag", min_value=0.5, max_value=3.0, value=1.5, step=0.1)
     residual_threshold_bps = st.number_input("Residual threshold (bps) to flag", min_value=1, max_value=200, value=10, step=1)
     show_plots = st.checkbox("Show plots (per tenor)", value=True)
+    
     st.markdown("---")
+    with st.expander("Z-Score Definition & Interpretation"):
+        st.markdown("""
+        **Z-Score Formula:**  
+        `z = (current_yield - historical_mean) / historical_std_dev`  
+        - Calculated over the rolling historical window (last `history_days` days up to each date).  
+        - For rolling screening, averaged across the `rolling_days` window.
+
+        **Interpretation:**  
+        - **Positive z-score (> threshold):** Yield is above historical average → bond is "cheap" (higher yield = lower price).  
+        - **Negative z-score (< -threshold):** Yield is below historical average → bond is "rich" (lower yield = higher price).  
+        - **Near zero:** Yield is at historical average → neutral.  
+        - Higher absolute z-score indicates stronger deviation from normal.
+        """)
     st.write("Data source: U.S. Treasury daily yield curve CSV")
     st.write(f"CSV URL: {TREASURY_CSV_URL}")
 
@@ -164,64 +184,65 @@ with st.spinner("Downloading Treasury yield curve data..."):
         st.stop()
 
 st.write(f"Data range: {df['DATE'].min().date()} — {df['DATE'].max().date()}")
-latest = df.iloc[-1]
-st.subheader(f"Latest yields: {latest['DATE'].date()}")
+#latest = df.iloc[-1]
+#st.subheader(f"Latest yields: {latest['DATE'].date()}")
+rolling_df = df.tail(rolling_days)  # Get last N days
+st.subheader(f"Rolling yields (last {rolling_days} days): {rolling_df['DATE'].min().date()} — {rolling_df['DATE'].max().date()}")
 
-# Gather available tenors for latest date
+# Gather available tenors (assume consistent across recent days; use the latest for tenors list)
 labels, months = make_month_vector()
-present_labels, present_months, present_yields = filter_available_tenors(latest)
+present_labels, _, _ = filter_available_tenors(rolling_df.iloc[-1])  # Use latest for tenor list
 
-# Cross-sectional spline fit (fit on available tenors and compute fitted at same points)
-fitted_vals, residuals = fit_spline_and_residuals(present_months, present_yields, present_months)
-
-# Time-series z-score: for each tenor compute rolling mean/std over history_days (or as available)
 history_df = df.set_index('DATE').copy()
-results = []
-for label, m, actual_y in zip(present_labels, present_months, present_yields):
-    # prepare series for label
-    if label not in history_df.columns:
-        # fallback: try small variations
-        series = pd.Series(dtype=float)
-    else:
-        series = history_df[label].dropna()
-    # use last history_days entries up to latest date
-    series_cut = series.tail(history_days)
-    if len(series_cut) >= 10:
-        mu = series_cut.mean()
-        sigma = series_cut.std(ddof=0)
-        z = (actual_y - mu) / sigma if sigma > 0 else np.nan
-    else:
-        mu = np.nan; sigma = np.nan; z = np.nan
 
-    # residual for cross-sectional
-    idx = present_labels.index(label)
-    residual = residuals[idx] if residuals is not None else np.nan  # actual - fitted
-    residual_bps = residual * 100  # convert to basis points roughly (1% = 100 bps)
+# Collect results across rolling days
+all_results = []
+for idx, row in rolling_df.iterrows():
+    present_labels_day, present_months_day, present_yields_day = filter_available_tenors(row)
+    # Cross-sectional spline fit for this day
+    fitted_vals, residuals = fit_spline_and_residuals(present_months_day, present_yields_day, present_months_day)
+    
+    for label, m in zip(present_labels, months):  # Loop over all possible tenors
+        if label in present_labels_day:
+            actual_y = present_yields_day[present_labels_day.index(label)]
+            idx_res = present_labels_day.index(label)
+            residual = residuals[idx_res] if residuals is not None else np.nan
+            residual_bps = residual * 100
+        else:
+            actual_y = np.nan; residual = np.nan; residual_bps = np.nan
+        
+        # Time-series z-score (rolling per day)
+        if label in history_df.columns:
+            series = history_df[label].loc[:row['DATE']].dropna()
+            series_cut = series.tail(history_days)
+            if len(series_cut) >= 10:
+                mu = series_cut.mean()
+                sigma = series_cut.std(ddof=0)
+                z = (actual_y - mu) / sigma if sigma > 0 and not pd.isna(actual_y) else np.nan
+            else:
+                mu = np.nan; sigma = np.nan; z = np.nan
+        else:
+            mu = np.nan; sigma = np.nan; z = np.nan
+        
+        # Flags
+        flag_z = "cheap" if (not pd.isna(z) and z > z_threshold) else ("rich" if (not pd.isna(z) and z < -z_threshold) else "neutral")
+        flag_res = "cheap" if residual_bps > residual_threshold_bps else ("rich" if residual_bps < -residual_threshold_bps else "neutral")
+        
+        all_results.append({
+            "date": row['DATE'],
+            "tenor": label,
+            "months": m,
+            "yield_%": actual_y,
+            "hist_mean_%": mu,
+            "hist_std_%": sigma,
+            "z_score": z,
+            "residual_%": residual,
+            "residual_bps": residual_bps,
+            "flag_z": flag_z,
+            "flag_res": flag_res
+        })
 
-    # flags
-    flag_z = "cheap" if (not pd.isna(z) and z > z_threshold) else ("rich" if (not pd.isna(z) and z < -z_threshold) else "neutral")
-    flag_res = "cheap" if residual_bps > residual_threshold_bps else ("rich" if residual_bps < -residual_threshold_bps else "neutral")
-    results.append({
-        "tenor": label,
-        "months": m,
-        "yield_%": actual_y,
-        "hist_mean_%": mu,
-        "hist_std_%": sigma,
-        "z_score": z,
-        "residual_%": residual,
-        "residual_bps": residual_bps,
-        "flag_z": flag_z,
-        "flag_res": flag_res
-    })
-
-#res_df = pd.DataFrame(results).set_index('tenor')
-if results:
-    res_df = pd.DataFrame(results).set_index('tenor')
-else:
-    st.error("No tenor data found — check column names in the Treasury CSV.")
-    st.stop()
-
-# Combine flags
+# Combine flags function (moved here to be defined before use)
 def combine_flags(row):
     if row['flag_z'] == 'cheap' and row['flag_res'] == 'cheap':
         return 'Strong Cheap'
@@ -233,37 +254,59 @@ def combine_flags(row):
         return 'Weak Rich'
     return 'Neutral'
 
-res_df['signal'] = res_df.apply(combine_flags, axis=1)
+# Aggregate results per tenor across rolling days
+agg_results = []
+for label in present_labels:
+    tenor_data = [r for r in all_results if r['tenor'] == label and not pd.isna(r['yield_%'])]
+    if tenor_data:
+        avg_yield = np.mean([r['yield_%'] for r in tenor_data])
+        avg_z = np.mean([r['z_score'] for r in tenor_data if not pd.isna(r['z_score'])]) if any(not pd.isna(r['z_score']) for r in tenor_data) else np.nan
+        avg_residual_bps = np.mean([r['residual_bps'] for r in tenor_data if not pd.isna(r['residual_bps'])]) if any(not pd.isna(r['residual_bps']) for r in tenor_data) else np.nan
+        # Mode of combined signals
+        signals = [combine_flags(pd.Series({'flag_z': r['flag_z'], 'flag_res': r['flag_res']})) for r in tenor_data]
+        mode_signal = pd.Series(signals).mode().iloc[0] if signals else 'Neutral'
+        agg_results.append({
+            "tenor": label,
+            "months": tenor_data[0]['months'],  # Same for all
+            "avg_yield_%": avg_yield,
+            "avg_z_score": avg_z,
+            "avg_residual_bps": avg_residual_bps,
+            "signal": mode_signal
+        })
+
+if not agg_results:
+    st.error("No data found in rolling window.")
+    st.stop()
+
+res_df = pd.DataFrame(agg_results).set_index('tenor')
 
 # Display table
-st.subheader("Screening results")
+st.subheader("Aggregated Screening results (rolling)")
 
 # prepare display with styling
-display_cols = ['months','yield_%','hist_mean_%','hist_std_%','z_score','residual_bps','flag_z','flag_res','signal']
+display_cols = ['months', 'avg_yield_%', 'avg_z_score', 'avg_residual_bps', 'signal']
 styled = res_df[display_cols].copy()
 styled_df = styled.style.map(lambda v: _signal_bg_color(v), subset=['signal'])
-styled_df = styled_df.map(lambda v: _residual_style(v), subset=['residual_bps'])
+styled_df = styled_df.map(lambda v: _residual_style(v), subset=['avg_residual_bps'])
 styled_df = styled_df.format({
     'months': '{:.1f}',
-    'yield_%': '{:.3f}',
-    'hist_mean_%': '{:.3f}',
-    'hist_std_%': '{:.3f}',
-    'z_score': '{:.2f}',
-    'residual_bps': '{:.1f}'
+    'avg_yield_%': '{:.3f}',
+    'avg_z_score': '{:.2f}',
+    'avg_residual_bps': '{:.1f}'
 })
 st.dataframe(styled_df, height=480)
 
 # Highlight top candidates side-by-side
-top_cheap = res_df.sort_values('residual_bps', ascending=False).head(5)
-top_rich = res_df.sort_values('residual_bps').head(5)
+top_cheap = res_df.sort_values('avg_z_score', ascending=False).head(5)
+top_rich = res_df.sort_values('avg_z_score', ascending=True).head(5)
 
 col1, col2 = st.columns(2)
 with col1:
-    st.subheader("Top cheap (by residual bps)")
-    st.table(top_cheap[['yield_%','residual_bps','z_score','signal']])
+    st.subheader("Top cheap (by avg z-score)")
+    st.table(top_cheap[['avg_yield_%','avg_residual_bps','avg_z_score','signal']])
 with col2:
-    st.subheader("Top rich (by residual bps)")
-    st.table(top_rich[['yield_%','residual_bps','z_score','signal']])
+    st.subheader("Top rich (by avg z-score)")
+    st.table(top_rich[['avg_yield_%','avg_residual_bps','avg_z_score','signal']])
 
 # Optional per-tenor plots
 if show_plots:
@@ -273,7 +316,7 @@ if show_plots:
             series = history_df[tenor].dropna().tail(history_days*2)  # show more history for context
             fig, ax = plt.subplots(2,1, figsize=(10,3), sharex=True)
             ax[0].plot(series.index, series.values, label=f"{tenor} yield", color='#0b6cff')
-            ax[0].axhline(res_df.loc[tenor,'hist_mean_%'], color='gray', linestyle='--', label='hist mean')
+            ax[0].axhline(series.tail(history_days).mean(), color='gray', linestyle='--', label='hist mean')
             ax[0].set_ylabel("Yield %")
             ax[0].legend(loc='upper left', fontsize='small')
             # z-score
@@ -286,5 +329,8 @@ if show_plots:
             fig.tight_layout()
             st.pyplot(fig)
             plt.close(fig)
+
+rolling_df = df.tail(rolling_days)  # Get last N days
+st.subheader(f"Rolling yields (last {rolling_days} days): {rolling_df['DATE'].min().date()} — {rolling_df['DATE'].max().date()}")
 
 st.markdown("**Notes / Limitations:**\n- This is a simple screening tool. 'Cheap' here is purely relative to either the fitted cross-sectional curve or historical distribution.\n- For trading decisions, consider liquidity, on-the-run/off-the-run status, repo costs, carry, and risk.\n- For production use, add error handling, caching, and data quality checks.")

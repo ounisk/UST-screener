@@ -1,0 +1,20 @@
+[tool.poetry]
+name = "ust-screener"
+version = "0.1.0"
+description = ""
+authors = ["ounisk <78747844+ounisk@users.noreply.github.com>"]
+readme = "README.md"
+package-mode = false
+
+[tool.poetry.dependencies]
+python = "^3.12"
+requests = "^2.28"
+numpy = "^1.24"
+pandas = "^2.0"
+scipy = "^1.10"
+streamlit = "^1.28"
+matplotlib = "^3.7"
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"

@@ -1,3 +1,3 @@
 # UST-screener
 
-Screening tool to find cheap or rich US treasury bonds.
+Screening tool for finding cheap and rich US treasury bonds.
